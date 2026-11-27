@@ -35,7 +35,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await chrome.storage.session.remove(`task:${tabId}`);
-  await queueTabFinished(tabId, 'error');
+  await queueTabFinished(tabId, 'error', 'The tab was closed before it finished. Click Fill to retry.');
 });
 
 // ---------- entry points ----------
@@ -302,20 +302,27 @@ async function runBatch(handles, unlock) {
 
 // ---------- sheet fill queue ----------
 // Processes a long list a few creators at a time; each tab saves its data and closes.
-let pumpChain = Promise.resolve();
-const pump = () => (pumpChain = pumpChain.then(pumpOnce, pumpOnce));
+// Every change to the queue goes through ONE chain, so two tabs finishing at
+// the same moment can never overwrite each other (that used to drop creators).
+let qChain = Promise.resolve();
+const withQueue = (fn) => (qChain = qChain.then(fn, fn));
+const pump = () => withQueue(pumpOnce);
+const TAB_TIMEOUT = { unlock: 8 * 60 * 1000, plain: 3 * 60 * 1000 };
 
-async function startFill(handles, unlock) {
-  const { queue } = await chrome.storage.local.get('queue');
-  if (queue) return { ok: false, error: 'A fill is already running.' };
-  const list = [...new Set(handles)];
-  if (!list.length) return { ok: false, error: 'Nothing to fill.' };
-  await setStatus(list, 'queued');
-  await chrome.storage.local.set({
-    queue: { pending: list, active: {}, unlock, total: list.length, done: 0, groupId: null, windowId: null, startedAt: Date.now() }
+function startFill(handles, unlock) {
+  return withQueue(async () => {
+    const { queue } = await chrome.storage.local.get('queue');
+    if (queue) return { ok: false, error: 'A fill is already running.' };
+    const list = [...new Set(handles)];
+    if (!list.length) return { ok: false, error: 'Nothing to fill.' };
+    await setStatus(list, 'queued', null, '');
+    await chrome.storage.local.set({
+      queue: { all: list, pending: list.slice(), active: {}, unlock, total: list.length, done: 0, groupId: null, windowId: null, startedAt: Date.now() }
+    });
+    chrome.alarms.create('cxq-watchdog', { periodInMinutes: 1 });
+    await pumpOnce();
+    return { ok: true, total: list.length };
   });
-  await pump();
-  return { ok: true, total: list.length };
 }
 
 async function pumpOnce() {
@@ -335,8 +342,9 @@ async function pumpOnce() {
     } catch (_) {
       tab = await openCreatorTab(h, { unlock: q.unlock, mode, collect: true, autoClose: s.autoCloseTabs, sheetRun: true });
     }
-    q.active[tab.id] = h;
-    await setStatus([h], 'running');
+    q.active[tab.id] = { h, at: Date.now() };
+    await chrome.storage.local.set({ queue: q }); // save right away, before anything else can happen
+    await setStatus([h], 'running', null, '');
     try {
       q.groupId = await chrome.tabs.group(q.groupId != null ? { tabIds: [tab.id], groupId: q.groupId } : { tabIds: [tab.id] });
       await chrome.tabGroups.update(q.groupId, { title: 'CultureX sheet fill', color: 'orange', collapsed: false });
@@ -344,37 +352,79 @@ async function pumpOnce() {
       q.groupId = null;
     }
   }
-  if (!q.pending.length && !Object.keys(q.active).length) {
-    await chrome.storage.local.remove('queue');
-    const sheet = await getSheet();
-    const filled = sheet.rows.filter((r) => r.status === 'filled').length;
-    notify('Sheet fill finished', `${q.done} creator${q.done === 1 ? '' : 's'} processed · ${filled} fully filled. Open the Sheet to review and export.`);
-    return;
-  }
+  if (!q.pending.length && !Object.keys(q.active).length) return finishFill(q);
   await chrome.storage.local.set({ queue: q });
 }
 
-async function queueTabFinished(tabId, status) {
-  const { queue: q } = await chrome.storage.local.get('queue');
-  if (!q || !(tabId in q.active)) return false;
-  const h = q.active[tabId];
-  delete q.active[tabId];
-  q.done++;
-  await chrome.storage.local.set({ queue: q });
-  if (status) await setStatus([h], status, (r) => r.status === 'running');
-  await pump();
-  return true;
+// The run is over: anything that never reported back is marked failed (never left "queued"),
+// and the summary tells the truth.
+async function finishFill(q) {
+  await chrome.storage.local.remove('queue');
+  chrome.alarms.clear('cxq-watchdog');
+  const all = new Set(q.all || []);
+  await setStatus([...all], 'error', (r) => r.status === 'queued' || r.status === 'running', "Didn't finish. Click Fill to retry.");
+  const sheet = await getSheet();
+  const rows = sheet.rows.filter((r) => all.has(r.handle));
+  const filled = rows.filter((r) => r.status === 'filled').length;
+  const partial = rows.filter((r) => r.status === 'partial').length;
+  const failed = rows.length - filled - partial;
+  const summary = { at: Date.now(), total: rows.length, filled, partial, failed, unlock: q.unlock };
+  await chrome.storage.local.set({ lastRun: summary });
+  notify(
+    failed || partial ? 'Sheet fill finished, some creators need another try' : 'Sheet fill finished',
+    `${filled} of ${rows.length} fully filled` + (partial ? ` · ${partial} partly filled` : '') + (failed ? ` · ${failed} failed` : '') +
+      (failed || partial ? '. Open the Sheet and click Fill to retry just those.' : '. Open the Sheet to export.')
+  );
 }
 
-async function stopFill() {
-  const { queue: q } = await chrome.storage.local.get('queue');
-  if (!q) return true;
-  const left = q.pending;
-  q.pending = [];
-  await chrome.storage.local.set({ queue: q });
-  await setStatus(left, 'pending', (r) => r.status === 'queued');
-  await pump();
-  return true;
+function queueTabFinished(tabId, status, note) {
+  return withQueue(async () => {
+    const { queue: q } = await chrome.storage.local.get('queue');
+    if (!q || !(tabId in q.active)) return false;
+    const h = q.active[tabId].h || q.active[tabId];
+    delete q.active[tabId];
+    q.done++;
+    await chrome.storage.local.set({ queue: q });
+    // If the tab ended without saving data, say so on the row.
+    await setStatus([h], status || 'error', (r) => r.status === 'running', note || "Didn't finish. Click Fill to retry.");
+    await pumpOnce();
+    return true;
+  });
+}
+
+// Safety net: a tab that hangs (stuck page, slow unlock) is closed and marked, and the run moves on.
+function checkTimeouts() {
+  return withQueue(async () => {
+    const { queue: q } = await chrome.storage.local.get('queue');
+    if (!q) return chrome.alarms.clear('cxq-watchdog');
+    const limit = q.unlock ? TAB_TIMEOUT.unlock : TAB_TIMEOUT.plain;
+    let changed = false;
+    for (const [tabId, v] of Object.entries(q.active)) {
+      if (Date.now() - (v.at || 0) < limit) continue;
+      delete q.active[tabId];
+      q.done++;
+      changed = true;
+      await setStatus([v.h], 'error', (r) => r.status === 'running', 'Took too long in Influenzer. Click Fill to retry.');
+      await chrome.storage.session.remove(`task:${tabId}`);
+      chrome.tabs.remove(+tabId).catch(() => {});
+    }
+    if (changed) await chrome.storage.local.set({ queue: q });
+    await pumpOnce();
+  });
+}
+chrome.alarms.onAlarm.addListener((a) => a.name === 'cxq-watchdog' && checkTimeouts());
+
+function stopFill() {
+  return withQueue(async () => {
+    const { queue: q } = await chrome.storage.local.get('queue');
+    if (!q) return true;
+    const left = q.pending;
+    q.pending = [];
+    await chrome.storage.local.set({ queue: q });
+    await setStatus(left, 'pending', (r) => r.status === 'queued', '');
+    await pumpOnce();
+    return true;
+  });
 }
 
 // ---------- history / status ----------
@@ -433,9 +483,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await chrome.storage.session.remove(key);
         const bad = ['error', 'not-found'].includes(msg.status);
         if (task && task.sheetRun) {
-          if (bad) await setStatus([task.handle], msg.status === 'not-found' ? 'not-found' : 'error', (r) => r.status === 'running');
-          await queueTabFinished(tabId, null);
-          if (task.autoClose && !bad) setTimeout(() => chrome.tabs.remove(tabId).catch(() => {}), 1200);
+          // Close a finished tab before the next creator opens, so only N tabs are ever open.
+          if (task.autoClose && !bad) await chrome.tabs.remove(tabId).catch(() => {});
+          await queueTabFinished(tabId, msg.status === 'not-found' ? 'not-found' : 'error', msg.note);
         }
         return true;
       }
@@ -443,6 +493,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const task = (await chrome.storage.session.get(key))[key];
         await upsertRecord(msg.record, { create: !!(task && task.collect) });
         if (msg.debug) await chrome.storage.local.set({ [`debug:${msg.record.handle}`]: msg.debug });
+        return true;
+      }
+      case 'recentUnlock': {
+        const { unlockAttempts = {} } = await chrome.storage.local.get('unlockAttempts');
+        return Date.now() - (unlockAttempts[msg.handle] || 0) < 24 * 60 * 60 * 1000;
+      }
+      case 'noteUnlock': {
+        const { unlockAttempts = {} } = await chrome.storage.local.get('unlockAttempts');
+        unlockAttempts[msg.handle] = Date.now();
+        for (const [k, t] of Object.entries(unlockAttempts)) if (Date.now() - t > 7 * 864e5) delete unlockAttempts[k];
+        await chrome.storage.local.set({ unlockAttempts });
         return true;
       }
       case 'addToSheet':

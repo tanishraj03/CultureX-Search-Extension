@@ -256,35 +256,40 @@
     return !!(a && ((a.ages && a.ages.length) || (a.geoCities && a.geoCities.length)));
   };
 
-  async function unlockAudience(h) {
+  async function unlockAudience(h, task) {
     // Already unlocked? Influenzer's own data says so: no buttons, no credits.
     const rep0 = await waitFor(() => latestReport(h), 25000, 500);
     if (reportHasAudience(rep0)) return 'already-unlocked';
+    // Unlock was already clicked (before a reload, or in a recent run that was still
+    // processing): never click (and pay) twice.
+    if (task.unlockClicked || (await send({ type: 'recentUnlock', handle: h }))) return 'unlock-pending';
 
     const tab = await waitFor(findAudienceTab, 10000);
     if (tab) {
       realClick(tab);
       await sleep(1200);
     }
-    await waitFor(() => audienceDataVisible() || findUnlockButton() || findConfirmButton(), 10000, 400);
+    await waitFor(() => reportHasAudience(latestReport(h)) || findUnlockButton() || findConfirmButton(), 10000, 400);
+    if (reportHasAudience(latestReport(h))) return 'already-unlocked';
 
-    if ((audienceDataVisible() || reportHasAudience(latestReport(h))) && !findUnlockButton() && !findConfirmButton()) return 'already-unlocked';
-
+    const markClicked = async () => {
+      task.unlockClicked = true;
+      await send({ type: 'updateTask', patch: { unlockClicked: true } });
+      await send({ type: 'noteUnlock', handle: h });
+    };
     let confirm = findConfirmButton();
     if (!confirm) {
       const btn = findUnlockButton();
       if (!btn) return 'no-unlock-button';
+      await markClicked();
       realClick(btn);
       confirm = await waitFor(findConfirmButton, 5000, 250);
-    }
+    } else await markClicked();
     if (confirm) realClick(confirm);
 
-    const ok = await waitFor(
-      () => reportHasAudience(latestReport(h)) || (audienceDataVisible() && !findUnlockButton() && !findConfirmButton()),
-      40000,
-      500
-    );
-    return ok ? 'unlocked' : 'unlock-clicked';
+    // Done only when Influenzer's own data contains the audience.
+    const ok = await waitFor(() => reportHasAudience(latestReport(h)), 45000, 500);
+    return ok ? 'unlocked' : 'unlock-pending';
   }
 
   // ---------- task runner ----------
@@ -460,77 +465,64 @@
     scrollers.filter(Boolean).forEach((s) => (s.scrollTop = 0));
   }
 
-  async function collectForSheet(h) {
+  // Reads the sheet columns from Influenzer's own data for THIS creator only.
+  // Never reads numbers off the page (that picked up other accounts, e.g. the
+  // "Top Followers" list, or locked/placeholder figures while unlocking).
+  // Returns the record, 'reloading', or null if Influenzer never sent the data.
+  async function collectForSheet(h, task, needAudience) {
     toast(`Reading @${h}'s data for your sheet…`, 'info', 0);
     await send({ type: 'taskStatus', status: 'collecting' });
-    const rec = { handle: h, name: '', followers: null, er: null, avgViews: null, cities: null, age: null, audience: false };
-    const texts = {};
-    // Best source: Influenzer's own data for this creator.
-    const ig = await waitFor(() => (reportHasAudience(latestReport(h)) ? latestReport(h) : null), 8000, 500) || latestReport(h) || (await waitFor(() => latestReport(h), 15000, 500));
-    const fromRep = P.fromReport(ig);
-    if (fromRep) {
-      Object.assign(rec, { name: fromRep.name, followers: fromRep.followers, er: fromRep.er, avgViews: fromRep.avgViews });
-      if (fromRep.audience) Object.assign(rec, { audience: true, cities: fromRep.cities, age: fromRep.age });
+
+    let ig = await waitFor(() => latestReport(h), 45000, 500);
+    if (!ig) {
+      if ((task.dataReloads || 0) < 2) {
+        await send({ type: 'updateTask', patch: { dataReloads: (task.dataReloads || 0) + 1 } });
+        toast(`Influenzer hasn't sent @${h}'s data yet. Reloading…`, 'warn', 0);
+        location.reload();
+        return 'reloading';
+      }
+      return null;
     }
-    const complete = () => rec.name && rec.followers && rec.er && rec.avgViews && rec.audience && rec.cities && rec.cities.length && rec.age;
-    const grab = () => {
-      rec.name = rec.name || findName(h);
-      rec.followers = rec.followers || labeledValue(['Followers'], 'num');
-      rec.er = rec.er || labeledValue(P.ER_LABELS, 'pct');
-      rec.avgViews = rec.avgViews || labeledValue(P.VIEW_LABELS, 'num');
-    };
-    grab();
-    texts.card = mainText();
-    for (const tabName of complete() ? [] : ['Overview', 'Performance']) {
-      const tab = findTabNamed(tabName);
-      if (!tab) continue;
-      realClick(tab);
-      await sleep(1800);
-      await scrollThrough();
-      grab();
-      texts[tabName.toLowerCase()] = mainText();
-    }
-    const aud = complete() ? null : findTabNamed('Audience');
-    if (aud) {
-      realClick(aud);
-      await sleep(1800);
-      await scrollThrough();
-      texts.audience = mainText();
-      if (!rec.audience && audienceDataVisible() && !findUnlockButton()) {
-        rec.audience = true;
-        rec.cities = P.citiesFromText(texts.audience);
-        // Age bars are a chart; only trust text values if all three are present.
-        const ages = P.agesFromText(texts.audience.replace(/between the ages of[^\n]*/gi, ''));
-        rec.age = ages && ages['13-17'] != null && ages['18-24'] != null && ages['25-34'] != null ? ages : null;
+
+    if (needAudience && !reportHasAudience(ig)) {
+      // Unlocking can take a while on Influenzer's side: wait, then reload to fetch fresh data.
+      toast(`Waiting for Influenzer to finish unlocking @${h}'s audience…`, 'info', 0);
+      await send({ type: 'taskStatus', status: 'waiting-audience' });
+      ig = (await waitFor(() => { const r = latestReport(h); return reportHasAudience(r) ? r : null; }, 45000, 1000)) || latestReport(h) || ig;
+      if (!reportHasAudience(ig) && (task.audienceReloads || 0) < 3) {
+        await send({ type: 'updateTask', patch: { audienceReloads: (task.audienceReloads || 0) + 1 } });
+        location.reload();
+        return 'reloading';
       }
     }
 
-    // Fallbacks: page text, then the data the app loaded.
-    const all = Object.values(texts).join('\n');
-    rec.followers = rec.followers || P.textValue(all, ['Followers'], 'num');
-    rec.er = rec.er || P.textValue(all, P.ER_LABELS, 'pct');
-    rec.avgViews = rec.avgViews || P.textValue(all, P.VIEW_LABELS, 'num');
-    const j = P.fromJson(apiObjects(h));
-    rec.followers = rec.followers || j.followers;
-    rec.er = rec.er || j.er;
-    rec.avgViews = rec.avgViews || j.avgViews;
-    if (rec.audience) {
-      if (!rec.cities || !rec.cities.length) rec.cities = j.cities || [];
-      if (!rec.age) rec.age = j.age;
-    }
-    rec.cities = (rec.cities || []).slice(0, 3);
-
+    const d = P.fromReport(ig) || {};
+    const rec = {
+      handle: h,
+      name: d.name || findName(h) || '',
+      followers: d.followers || null,
+      er: d.er || null,
+      avgViews: d.avgViews || null,
+      audience: !!d.audience,
+      cities: (d.cities || []).slice(0, 3),
+      age: d.age || null
+    };
     const missing = [];
-    if (!rec.name) missing.push('Name');
     if (!rec.followers) missing.push('Followers');
     if (!rec.er) missing.push('ER');
     if (!rec.avgViews) missing.push('Average Views');
-    if (!rec.audience) missing.push('Audience (locked)');
-    else {
+    let note = '';
+    if (!rec.audience) {
+      missing.push('Audience');
+      note = needAudience
+        ? 'Influenzer is still unlocking the audience. Click Fill again in a few minutes (no extra credits).'
+        : 'Audience is locked. Use "Fill: search + unlock audience" to add it.';
+    } else {
       if (!rec.cities.length) missing.push('Top 3 Locations');
       if (!rec.age) missing.push('Age split');
     }
     rec.missing = missing;
+    rec.note = note;
     rec.status = missing.length ? 'partial' : 'filled';
 
     const debug = {
@@ -538,8 +530,7 @@
       url: location.href,
       at: new Date().toISOString(),
       record: rec,
-      texts,
-      api: apiBodies.slice(-15).map((b) => ({ url: b.url, body: b.body.slice(0, 250000) }))
+      api: apiBodies.slice(-10).map((x) => ({ url: x.url, body: x.body.slice(0, 250000) }))
     };
     await send({ type: 'record', record: rec, debug });
     return rec;
@@ -655,26 +646,36 @@
     }
 
     if (!task.unlock) {
-      if (task.collect) await collectForSheet(h);
+      if (task.collect) {
+        const r = await collectForSheet(h, task, false);
+        if (r === 'reloading') return;
+        if (!r) return finish('error', `Influenzer didn't send @${h}'s data. Click Fill to retry.`, 'err');
+      }
       return finish('loaded', `@${h} loaded${task.collect ? ' and saved to your sheet' : ''}.`, 'ok');
     }
 
     // 3) Unlock the Audience tab with credits.
     toast(`Unlocking audience for @${h}…`, 'info', 0);
     await send({ type: 'taskStatus', status: 'unlocking' });
-    const res = await unlockAudience(h);
-    if (task.collect) await collectForSheet(h);
+    let res = await unlockAudience(h, task);
+    let rec = null;
+    if (task.collect) {
+      rec = await collectForSheet(h, task, true);
+      if (rec === 'reloading') return;
+      if (!rec) return finish('error', `Influenzer didn't send @${h}'s data. Click Fill to retry.`, 'err');
+      if (res === 'unlock-pending' && rec.audience) res = 'unlocked';
+    }
     const msgs = {
       unlocked: [`Audience unlocked for @${h}.`, 'ok'],
       'already-unlocked': [`Audience was already unlocked for @${h}. No credits used.`, 'ok'],
-      'unlock-clicked': [`Clicked unlock for @${h}. Check the Audience tab.`, 'warn'],
+      'unlock-pending': [`Influenzer is still unlocking @${h}'s audience. Run Fill again in a few minutes to add it (no extra credits).`, 'warn'],
       'no-unlock-button': [
         `Couldn't find an unlock button on @${h}'s Audience tab. Adjust the button keywords in the extension settings if it's labelled differently.`,
         'warn'
       ]
     };
     const [m, k] = msgs[res] || [`Finished @${h}.`, 'info'];
-    return finish(res, task.collect ? `${m} Saved to your sheet.` : m, k);
+    return finish(res, task.collect ? `${m}${rec && rec.status === 'filled' ? ' Saved to your sheet.' : ''}` : m, k);
   }
 
   // ---------- boot ----------

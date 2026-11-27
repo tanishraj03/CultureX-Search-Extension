@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CultureX Quick Search",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Select Instagram creators anywhere, press your hotkey, open them in Influenzer Search & Analysis, unlock audiences, and build an exportable creator sheet.",
   "permissions": [
     "activeTab",
@@ -13,7 +13,8 @@
     "clipboardRead",
     "clipboardWrite",
     "notifications",
-    "unlimitedStorage"
+    "unlimitedStorage",
+    "alarms"
   ],
   "host_permissions": [
     "https://app.influenzer.io/*"

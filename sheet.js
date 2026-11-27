@@ -13,12 +13,13 @@ const STATUS = {
   running: ['Filling…', 'busy'],
   filled: ['Filled', 'ok'],
   partial: ['Partly filled', 'warn'],
-  error: ['Error', 'err'],
+  error: ['Failed', 'err'],
   'not-found': ['Not found', 'err']
 };
 
 let sheet = await getSheet();
 let queue = (await chrome.storage.local.get('queue')).queue;
+let lastRun = (await chrome.storage.local.get('lastRun')).lastRun;
 
 function toast(t) {
   $('#toast').textContent = t;
@@ -65,7 +66,8 @@ function render() {
     .map((r, i) => {
       const v = rowValues(r, i);
       const [label, cls] = STATUS[r.status] || [r.status, ''];
-      const tip = r.missing && r.missing.length ? `Missing: ${r.missing.join(', ')}` : '';
+      const why = r.status === 'filled' ? '' : r.note || (r.missing && r.missing.length ? `Missing: ${r.missing.join(', ')}` : '');
+      const tip = [r.note, r.missing && r.missing.length ? `Missing: ${r.missing.join(', ')}` : ''].filter(Boolean).join(' · ');
       return `<tr data-h="${esc(r.handle)}">
         <td class="num">${v.sr}</td>
         <td><input class="in" data-k="name" value="${esc(v.name)}" placeholder="@${esc(r.handle)}"></td>
@@ -81,7 +83,7 @@ function render() {
         <td class="mine"><input class="in" data-k="deliverables" value="${esc(v.deliverables)}" placeholder="—"></td>
         <td class="mine"><input class="in cost" data-k="cost" value="${esc(r.cost ?? '')}" placeholder="—"></td>
         ${extras.map((_, j) => `<td class="mine"><input class="in" data-k="extra" data-j="${j}" value="${esc((r.extras || [])[j] || '')}"></td>`).join('')}
-        <td><span class="status ${cls}" title="${esc(tip)}">${esc(label)}</span></td>
+        <td style="max-width:220px"><span class="status ${cls}" title="${esc(tip)}">${esc(label)}</span>${why && ['partial', 'error', 'not-found'].includes(r.status) ? `<div class="muted" style="font-size:11px;margin-top:4px;white-space:normal">${esc(why)}</div>` : ''}</td>
         <td style="white-space:nowrap"><button class="rowbtn" data-act="refill" title="Fill this creator again (search + unlock audience)">↻</button><button class="rowbtn" data-act="del" title="Remove from sheet">×</button></td>
       </tr>`;
     })
@@ -99,6 +101,17 @@ function render() {
     $('#barFill').style.width = `${(queue.done / Math.max(1, queue.total)) * 100}%`;
   }
   $('#fillCredits').disabled = $('#fillFree').disabled = !!queue || !n;
+
+  // Honest summary of the last fill, with a one-click retry for the unfinished ones.
+  const unfinished = sheet.rows.filter((r) => r.status !== 'filled').length;
+  $('#lastRun').hidden = !!queue || !lastRun || !n;
+  if (lastRun && !queue) {
+    const parts = [`${lastRun.filled} of ${lastRun.total} filled`];
+    if (lastRun.partial) parts.push(`${lastRun.partial} partly filled`);
+    if (lastRun.failed) parts.push(`${lastRun.failed} failed`);
+    $('#lastRunText').textContent = `Last fill: ${parts.join(' · ')}.` + (unfinished ? ` ${unfinished} creator${unfinished === 1 ? ' still needs' : 's still need'} data.` : ' Everything is filled.');
+    $('#retryBtn').hidden = !unfinished;
+  }
 }
 
 // ---------- editing ----------
@@ -212,8 +225,10 @@ $('#file').onchange = async () => {
 
 // ---------- filling ----------
 async function fill(unlock) {
-  let targets = sheet.rows.filter((r) => !['filled', 'queued', 'running'].includes(r.status));
-  if (!unlock) targets = sheet.rows.filter((r) => !r.followers || !r.er || !r.avgViews || !r.name);
+  // Everything that isn't fully filled. (Rows stuck as "Queued"/"Filling…" from an
+  // earlier run are included too: no fill is running, so they never finished.)
+  let targets = sheet.rows.filter((r) => r.status !== 'filled');
+  if (!unlock) targets = sheet.rows.filter((r) => !r.followers || !r.er || !r.avgViews || !r.name || r.status === 'error');
   if (!targets.length) {
     if (!confirm('Every creator is already filled. Refresh all of them?')) return;
     targets = sheet.rows;
@@ -229,6 +244,7 @@ async function fill(unlock) {
 $('#fillCredits').onclick = () => fill(true);
 $('#fillFree').onclick = () => fill(false);
 $('#stopBtn').onclick = () => chrome.runtime.sendMessage({ type: 'stopFill' });
+$('#retryBtn').onclick = () => fill(true);
 
 // ---------- export ----------
 $('#xlsxBtn').onclick = () => {
@@ -283,8 +299,9 @@ chrome.storage.onChanged.addListener(async (c, area) => {
   if (area !== 'local') return;
   if (c.sheet) sheet = c.sheet.newValue || (await getSheet());
   if ('queue' in c) queue = c.queue.newValue;
+  if (c.lastRun) lastRun = c.lastRun.newValue;
   if (c.credits) showCredits(c.credits.newValue);
-  if (c.sheet || 'queue' in c) render();
+  if (c.sheet || 'queue' in c || c.lastRun) render();
 });
 document.addEventListener('focusout', () => setTimeout(render, 50));
 function showCredits(cr) {

@@ -69,16 +69,31 @@ export function upsertRecord(rec, { create = true } = {}) {
       if (rec.cities && rec.cities.length) row.cities = rec.cities;
       if (rec.age) row.age = rec.age;
     }
-    row.missing = rec.missing || [];
-    row.status = rec.status || 'filled';
+    // Judge the row by what it now holds (earlier audience data counts too).
+    const missing = [];
+    if (!row.followers) missing.push('Followers');
+    if (!row.er) missing.push('ER');
+    if (!row.avgViews) missing.push('Average Views');
+    if (!row.audience) missing.push('Audience');
+    else {
+      if (!row.cities || !row.cities.length) missing.push('Top 3 Locations');
+      if (!row.age) missing.push('Age split');
+    }
+    row.missing = missing;
+    row.note = row.audience ? '' : rec.note || '';
+    row.status = missing.length ? 'partial' : 'filled';
     row.updatedAt = Date.now();
     return true;
   });
 }
 
-export function setStatus(handles, status, onlyIf) {
+export function setStatus(handles, status, onlyIf, note) {
   const set = new Set(handles);
   return mutate((sheet) => {
-    for (const r of sheet.rows) if (set.has(r.handle) && (!onlyIf || onlyIf(r))) r.status = status;
+    for (const r of sheet.rows) {
+      if (!set.has(r.handle) || (onlyIf && !onlyIf(r))) continue;
+      r.status = status;
+      if (note !== undefined) r.note = note;
+    }
   });
 }
