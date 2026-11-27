@@ -251,6 +251,28 @@
     }
     return null;
   }
+  // Influenzer's basic data (always sent). Returns { ig, unlocked } or null.
+  function latestInsights(h, needStats = true) {
+    let fallback = null;
+    for (let i = apiBodies.length - 1; i >= 0; i--) {
+      const b = apiBodies[i].body;
+      if (b.indexOf('"insights"') < 0 || b.toLowerCase().indexOf(h) < 0) continue;
+      try {
+        const r = JSON.parse(b).result || {};
+        const ig = r.insights && r.insights.instagram;
+        if (!ig || String(ig.username || '').toLowerCase() !== h) continue;
+        const out = { ig, unlocked: r.unlock_status === true ? true : r.unlock_status === false ? false : null };
+        if (!needStats || ig.statistics) return out;
+        fallback = fallback || out;
+      } catch (_) {}
+    }
+    return needStats ? null : fallback;
+  }
+  const knownLocked = (h) => {
+    const x = latestInsights(h, false);
+    return !!(x && x.unlocked === false);
+  };
+
   const reportHasAudience = (ig) => {
     const a = ig && ig.audience && (ig.audience.data || ig.audience);
     return !!(a && ((a.ages && a.ages.length) || (a.geoCities && a.geoCities.length)));
@@ -258,7 +280,8 @@
 
   async function unlockAudience(h, task) {
     // Already unlocked? Influenzer's own data says so: no buttons, no credits.
-    const rep0 = await waitFor(() => latestReport(h), 25000, 500);
+    await waitFor(() => latestReport(h) || knownLocked(h), 25000, 500);
+    const rep0 = latestReport(h);
     if (reportHasAudience(rep0)) return 'already-unlocked';
     // Unlock was already clicked (before a reload, or in a recent run that was still
     // processing): never click (and pay) twice.
@@ -473,8 +496,12 @@
     toast(`Reading @${h}'s data for your sheet…`, 'info', 0);
     await send({ type: 'taskStatus', status: 'collecting' });
 
-    let ig = await waitFor(() => latestReport(h), 45000, 500);
-    if (!ig) {
+    // 1) Basic data (name, followers, ER, views) arrives for every creator, locked or not.
+    const basic = await waitFor(() => latestInsights(h), 40000, 500);
+    // 2) Advanced data (audience) only exists once the profile is unlocked.
+    const locked = basic ? basic.unlocked === false : knownLocked(h);
+    let ig = locked && !needAudience ? null : await waitFor(() => latestReport(h), locked ? 5000 : 30000, 500);
+    if (!basic && !ig) {
       if ((task.dataReloads || 0) < 2) {
         await send({ type: 'updateTask', patch: { dataReloads: (task.dataReloads || 0) + 1 } });
         toast(`Influenzer hasn't sent @${h}'s data yet. Reloading…`, 'warn', 0);
@@ -496,13 +523,15 @@
       }
     }
 
+    // Advanced numbers when we have them (same as before), basic numbers otherwise.
     const d = P.fromReport(ig) || {};
+    const bsc = (basic && P.fromInsights(basic.ig)) || {};
     const rec = {
       handle: h,
-      name: d.name || findName(h) || '',
-      followers: d.followers || null,
-      er: d.er || null,
-      avgViews: d.avgViews || null,
+      name: d.name || bsc.name || findName(h) || '',
+      followers: d.followers || bsc.followers || null,
+      er: d.er || bsc.er || null,
+      avgViews: d.avgViews || bsc.avgViews || null,
       audience: !!d.audience,
       cities: (d.cities || []).slice(0, 3),
       age: d.age || null
@@ -516,7 +545,9 @@
       missing.push('Audience');
       note = needAudience
         ? 'Influenzer is still unlocking the audience. Click Fill again in a few minutes (no extra credits).'
-        : 'Audience is locked. Use "Fill: search + unlock audience" to add it.';
+        : locked
+          ? 'Profile is locked in Influenzer. Use "Fill: search + unlock audience" to add the audience (uses credits).'
+          : "Influenzer didn't load the audience this time. Click Fill again.";
     } else {
       if (!rec.cities.length) missing.push('Top 3 Locations');
       if (!rec.age) missing.push('Age split');

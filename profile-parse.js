@@ -193,6 +193,30 @@
     return out;
   }
 
+  // Influenzer's basic data (always sent, even for locked creators):
+  // result.insights.instagram  { name, username, follower, statistics: { reels|overall|posts: { "8"|"12"|"16"|"24": {...} } } }
+  function fromInsights(ig) {
+    if (!ig) return null;
+    const num = (v) => (v == null || v === '' ? null : isFinite(+v) ? +v : null);
+    // Use the widest window Influenzer computed (up to 24 items) so one viral reel skews it less.
+    const widest = (o) => {
+      if (!o || typeof o !== 'object') return null;
+      const k = Object.keys(o).filter((x) => /^\d+$/.test(x)).sort((a, b) => +b - +a)[0];
+      return k ? o[k] : null;
+    };
+    const st = ig.statistics || {};
+    const reels = widest(st.reels);
+    const overall = widest(st.overall);
+    const views = num(reels && reels.avgViews) || num(overall && overall.avgViews);
+    const er = num(overall && overall.avgEngagement) ?? num(reels && reels.avgEngagement);
+    return {
+      name: ig.name || '',
+      followers: num(ig.follower),
+      er: er == null ? null : +er.toFixed(2),
+      avgViews: views ? Math.round(views) : null
+    };
+  }
+
   function category(followers) {
     if (!followers) return '';
     if (followers < 10000) return 'Nano';
@@ -202,7 +226,7 @@
   }
 
   const api = {
-    parseCount, parsePct, textValue, fromReport, citiesFromText, agesFromText, agesFromJson, citiesFromJson,
+    parseCount, parsePct, textValue, fromReport, fromInsights, citiesFromText, agesFromText, agesFromJson, citiesFromJson,
     fromJson, category, ER_LABELS, VIEW_LABELS, AGES
   };
   root.CXParse = api;

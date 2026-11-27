@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CultureX Quick Search",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Select Instagram creators anywhere, press your hotkey, open them in Influenzer Search & Analysis, unlock audiences, and build an exportable creator sheet.",
   "permissions": [
     "activeTab",

@@ -41,7 +41,7 @@ Sr. No. · Name · Followers · Link · Category · ER · Average Views · Top 3
 - **Export Excel** (formatted, with merged headers, % formats and clickable links), **Export CSV**, or **Copy for Google Sheets** (then paste into cell A1).
 - ↻ on a row re-fills that creator; × removes it.
 - After every fill, a summary shows how many were filled, partly filled or failed, and **Retry unfinished** re-runs only those. Each unfinished row says why.
-- All numbers come from Influenzer's own data for that exact creator, never from text on the page. If an audience is still being unlocked, the extension waits and re-checks instead of guessing; if it's still processing, the row says so and a later Fill picks it up without spending another credit.
+- All numbers come from Influenzer's own data for that exact creator, never from text on the page. Name, followers, ER and views come from the basic data Influenzer sends for every creator (locked or not); the audience columns need the profile unlocked. If an audience is still being unlocked, the extension waits and re-checks instead of guessing; if it's still processing, the row says so and a later Fill picks it up without spending another credit.
 - If a column comes back empty for a creator, use ⋯ → **Download debug data** and send that file over so the reader can be tuned to Influenzer's exact layout.
 
 ## Credits safety
